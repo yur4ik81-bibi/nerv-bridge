@@ -83,6 +83,7 @@ fi
 
 extract_json_str() {
   KEY="$1"
+  # shellcheck disable=SC2016
   printf "%s" "$BODY" | "$BB" awk -v k="$KEY" '
   { s = s $0 "\n" }
   END {
@@ -121,6 +122,7 @@ printf "%s" "$BODY" | "$BB" grep -Eq '"stream"[[:space:]]*:[[:space:]]*true' && 
 
 case "${REQUEST_URI}${PATH_INFO}" in
   */v1/chat/completions*)
+    # shellcheck source=/dev/null
     [ -f "$BASE_DIR/upstream.conf" ] && . "$BASE_DIR/upstream.conf"
     if [ -n "$UPSTREAM_URL" ] && [ -n "$UPSTREAM_KEY" ]; then
       RESP=$("$BB" wget -q -O - \
