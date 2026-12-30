@@ -1,0 +1,29 @@
+name: NERV Bridge ShellCheck & Package
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ShellCheck
+        run: |
+          shellcheck -s sh customize.sh service.sh www/cgi-bin/api > sc.txt 2>&1 || true
+          if [ -s sc.txt ]; then
+            {
+              echo "## ShellCheck Report"
+              echo '```'
+              cat sc.txt
+              echo '```'
+            } > report.md
+            gh issue create --title "ShellCheck Audit $(date -u +%Y-%m-%d_%H:%M)" --body-file report.md
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

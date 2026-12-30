@@ -1,0 +1,221 @@
+#!/system/bin/sh
+export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:/system/bin:/system/xbin:$PATH"
+BB=""
+for p in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /system/bin/busybox /system/xbin/busybox; do
+  if [ -x "$p" ]; then
+    BB="$p"
+    break
+  fi
+done
+[ -z "$BB" ] && BB="$(which busybox 2>/dev/null)"
+
+BASE_DIR="/data/media/0/line"
+BACKUP_DIR="/data/media/0/Аптечка"
+TOKEN_FILE="$BASE_DIR/token.txt"
+
+json_escape() {
+  /system/bin/sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | /system/bin/awk 'BEGIN{ORS=""}{gsub(/\r/,"");gsub(/\t/,"\\t");if(NR>1)printf "\\n";printf "%s",$0}'
+}
+
+send_headers() {
+  CODE="$1"
+  CTYPE="$2"
+  printf "Status: %s\r\n" "$CODE"
+  printf "Content-Type: %s\r\n" "$CTYPE"
+  printf "Access-Control-Allow-Origin: *\r\n"
+  printf "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
+  printf "Access-Control-Allow-Headers: Content-Type, Authorization, X-Nerv-Token, X-Title, HTTP-Referer\r\n"
+  printf "Cache-Control: no-cache\r\n"
+  printf "\r\n"
+}
+
+send_json() {
+  CODE="$1"
+  OK_VAL="$2"
+  MSG="$3"
+  ESC_MSG=$(printf "%s" "$MSG" | json_escape)
+  send_headers "$CODE" "application/json; charset=utf-8"
+  printf '{"ok":%s,"output":"%s"}' "$OK_VAL" "$ESC_MSG"
+  exit 0
+}
+
+if [ "$REQUEST_METHOD" = "OPTIONS" ]; then
+  send_headers "204 No Content" "text/plain"
+  exit 0
+fi
+
+EXPECTED_TOKEN=""
+[ -s "$TOKEN_FILE" ] && EXPECTED_TOKEN=$("$BB" tr -d " \r\n\t" < "$TOKEN_FILE")
+
+if [ -n "$EXPECTED_TOKEN" ]; then
+  AUTH_OK=0
+  case "$HTTP_AUTHORIZATION" in
+    "Bearer $EXPECTED_TOKEN") AUTH_OK=1 ;;
+  esac
+  [ "$HTTP_X_NERV_TOKEN" = "$EXPECTED_TOKEN" ] && AUTH_OK=1
+  if [ "$AUTH_OK" -ne 1 ]; then
+    send_json "401 Unauthorized" "false" "Ошибка авторизации: неверный или отсутствует токен ($TOKEN_FILE)"
+  fi
+fi
+
+if [ "$REQUEST_METHOD" = "GET" ]; then
+  case "${REQUEST_URI}${PATH_INFO}" in
+    */v1/models*)
+      NOW=$("$BB" date +%s)
+      send_headers "200 OK" "application/json; charset=utf-8"
+      printf '{"object":"list","data":[{"id":"nerv-local","object":"model","created":%s,"owned_by":"nerv"}]}' "$NOW"
+      exit 0
+      ;;
+    *)
+      send_json "200 OK" "true" "NERV_BRIDGE_V2.1_READY"
+      ;;
+  esac
+fi
+
+BODY=""
+if [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt 0 ] 2>/dev/null; then
+  BODY=$("$BB" head -c "$CONTENT_LENGTH" 2>/dev/null)
+fi
+
+if [ -z "$BODY" ]; then
+  send_json "400 Bad Request" "false" "Пустое тело запроса (проверьте поддержку POST в E404 или шлите на /cgi-bin/api)"
+fi
+
+extract_json_str() {
+  KEY="$1"
+  printf "%s" "$BODY" | "$BB" awk -v k="$KEY" '
+  { s = s $0 "\n" }
+  END {
+    pat = "\"" k "\"[[:space:]]*:[[:space:]]*\""
+    last_out = ""
+    while (match(s, pat)) {
+      rest = substr(s, RSTART + RLENGTH)
+      out = ""; esc = 0; end_pos = 0
+      for (i = 1; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (esc) {
+          if (c == "n") out = out "\n"
+          else if (c == "r") out = out "\r"
+          else if (c == "t") out = out "\t"
+          else out = out c
+          esc = 0
+        } else if (c == "\\") {
+          esc = 1
+        } else if (c == "\"") {
+          end_pos = i
+          break
+        } else {
+          out = out c
+        }
+      }
+      last_out = out
+      if (end_pos > 0) s = substr(rest, end_pos + 1)
+      else break
+    }
+    printf "%s", last_out
+  }'
+}
+
+IS_STREAM=0
+printf "%s" "$BODY" | "$BB" grep -Eq '"stream"[[:space:]]*:[[:space:]]*true' && IS_STREAM=1
+
+case "${REQUEST_URI}${PATH_INFO}" in
+  */v1/chat/completions*)
+    [ -f "$BASE_DIR/upstream.conf" ] && . "$BASE_DIR/upstream.conf"
+    if [ -n "$UPSTREAM_URL" ] && [ -n "$UPSTREAM_KEY" ]; then
+      RESP=$("$BB" wget -q -O - \
+        --header="Content-Type: application/json" \
+        --header="Authorization: Bearer $UPSTREAM_KEY" \
+        --post-data="$BODY" "$UPSTREAM_URL" 2>/dev/null)
+      if [ -n "$RESP" ]; then
+        if [ "$IS_STREAM" -eq 1 ]; then
+          send_headers "200 OK" "text/event-stream; charset=utf-8"
+        else
+          send_headers "200 OK" "application/json; charset=utf-8"
+        fi
+        printf "%s" "$RESP"
+        exit 0
+      fi
+    fi
+
+    USER_MSG=$(extract_json_str "content")
+    REPLY="Локальный узел Н.Е.Р.В. активен. Апстрим LLM не настроен в $BASE_DIR/upstream.conf. Получено символов: ${#USER_MSG}."
+    ESC_REPLY=$(printf "%s" "$REPLY" | json_escape)
+    NOW=$("$BB" date +%s)
+
+    if [ "$IS_STREAM" -eq 1 ]; then
+      send_headers "200 OK" "text/event-stream; charset=utf-8"
+      printf 'data: {"id":"chatcmpl-nerv","object":"chat.completion.chunk","created":%s,"model":"nerv-local","choices":[{"index":0,"delta":{"role":"assistant","content":"%s"},"finish_reason":null}]}\n\n' "$NOW" "$ESC_REPLY"
+      printf 'data: {"id":"chatcmpl-nerv","object":"chat.completion.chunk","created":%s,"model":"nerv-local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' "$NOW"
+      printf 'data: [DONE]\n\n'
+    else
+      send_headers "200 OK" "application/json; charset=utf-8"
+      printf '{"id":"chatcmpl-nerv","object":"chat.completion","created":%s,"model":"nerv-local","choices":[{"index":0,"message":{"role":"assistant","content":"%s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}' "$NOW" "$ESC_REPLY"
+    fi
+    exit 0
+    ;;
+esac
+
+ACTION=$(extract_json_str "action")
+[ -z "$ACTION" ] && ACTION="exec"
+
+if [ "$ACTION" = "memory" ]; then
+  OUT=""
+  if [ -f "$BASE_DIR/core_mini.md" ]; then
+    OUT=$(cat "$BASE_DIR/core_mini.md")
+  else
+    OUT="# Мини-ядро не найдено на устройстве"
+  fi
+  OUT="$OUT
+
+---
+## ОТКРЫТАЯ ПАПКА УЗЛА ($BASE_DIR/node | Ядро: Локальное)"
+  for fn in device.txt network.txt settings.txt; do
+    if [ -f "$BASE_DIR/node/$fn" ]; then
+      OUT="$OUT
+
+### [$fn]
+$(cat "$BASE_DIR/node/$fn")"
+    fi
+  done
+  send_json "200 OK" "true" "$OUT"
+fi
+
+if [ "$ACTION" = "backup" ]; then
+  TSD=$("$BB" date +"%Y%m%d%H%M%S")
+  ARC="$BACKUP_DIR/line_backup_node_${TSD}.tar.gz"
+  mkdir -p "$BACKUP_DIR"
+  if [ -d "$BASE_DIR" ]; then
+    "$BB" tar -czf "$ARC" -C "$BASE_DIR" . 2>/dev/null
+    chown media_rw:media_rw "$ARC" 2>/dev/null
+    send_json "200 OK" "true" "Локально OK: бэкап сохранён в $ARC"
+  else
+    send_json "200 OK" "false" "Каталог $BASE_DIR не найден"
+  fi
+fi
+
+RAW_CMD=$(extract_json_str "cmd")
+
+case "$RAW_CMD" in
+  LINE_PKG:*)
+    B64_DATA=$(printf "%s" "${RAW_CMD#LINE_PKG:}" | "$BB" tr -d " \r\n\t")
+    CMD=$(
+      {
+        "$BB" printf '\037\213\010\000\000\000\000\000\000\377'
+        printf "%s" "$B64_DATA" | "$BB" base64 -d 2>/dev/null | "$BB" tail -c +3 2>/dev/null
+      } | "$BB" gunzip 2>/dev/null
+    )
+    [ -z "$CMD" ] && send_json "200 OK" "false" "Ошибка распаковки LINE_PKG (zlib/base64)"
+    ;;
+  *)
+    CMD="$RAW_CMD"
+    ;;
+esac
+
+[ -z "$CMD" ] && send_json "200 OK" "true" "(пустая команда)"
+
+RES=$(printf "%s\n" "$CMD" | "$BB" timeout 20 /system/bin/sh 2>&1)
+RC=$?
+[ -z "$RES" ] && RES="(выполнено, код: $RC)"
+
+send_json "200 OK" "true" "$RES"

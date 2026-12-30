@@ -1,0 +1,7 @@
+id=nerv_bridge
+name=N.E.R.V. Bridge (LINE v2.1)
+version=v2.1
+versionCode=210
+author=Yura & Bibi
+description=Автономный root-мост на 127.0.0.1:8765 (busybox httpd + Shell/CGI, LINE_PKG и OpenAI-совместимый API со стримингом)
+updateJson=https://githubusercontent.com
