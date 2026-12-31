@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2034
 ENABLED=yes
 PID_FILE="/opt/var/run/nerv.pid"
 BIND_ADDR="192.168.1.1:8765"

@@ -21,6 +21,7 @@ STREAM_TIMEOUT=180
 NONSTREAM_TIMEOUT=45
 
 json_escape() {
+  # shellcheck disable=SC2016
   "$BB" tr -d '\001-\010\013-\037' | "$BB" awk '
     BEGIN { ORS=""; first=1 }
     {
@@ -129,6 +130,7 @@ fi
 
 extract_json_str() {
   KEY="$1"
+  # shellcheck disable=SC2016
   printf "%s" "$BODY" | "$BB" awk -v k="$KEY" '
   BEGIN { RS=""; pat="\"" k "\"" }
   {
@@ -275,11 +277,11 @@ if [ "$ACTION" = "backup" ]; then
   TSD=$("$BB" date +"%Y%m%d%H%M%S")
   ARC="$BACKUP_DIR/line_backup_router_${TSD}.tar.gz"
   mkdir -p "$BACKUP_DIR"
-  ITEMS=""
-  [ -f "$BASE_DIR/core_mini.md" ] && ITEMS="$ITEMS core_mini.md"
-  [ -d "$BASE_DIR/node" ] && ITEMS="$ITEMS node"
-  if [ -n "$ITEMS" ]; then
-    "$BB" tar -czf "$ARC" -C "$BASE_DIR" $ITEMS 2>/dev/null
+  set --
+  [ -f "$BASE_DIR/core_mini.md" ] && set -- "$@" "core_mini.md"
+  [ -d "$BASE_DIR/node" ] && set -- "$@" "node"
+  if [ "$#" -gt 0 ]; then
+    "$BB" tar -czf "$ARC" -C "$BASE_DIR" "$@" 2>/dev/null
     chmod 600 "$ARC" 2>/dev/null
     send_json "200 OK" "true" "Роутер OK: бэкап сохранён в $ARC"
   else
