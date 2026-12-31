@@ -10,7 +10,7 @@ done
 [ -z "$BB" ] && BB="$(which busybox 2>/dev/null)"
 
 BASE_DIR="/data/media/0/line"
-BACKUP_DIR="/data/media/0/Аптечка"
+BACKUP_DIR="/data/media/0/nerv_backup"
 TOKEN_FILE="$BASE_DIR/token.txt"
 
 json_escape() {

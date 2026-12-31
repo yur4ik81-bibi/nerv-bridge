@@ -55,5 +55,5 @@
    ```
 2. Запустите службу (при первом старте роутер сам создаст секретный ключ в файле `/opt/var/line/token.txt`):
    ```sh
-   /opt/etc/init.d/S99nerv start
+   /opt/etc/init.d/S99nerv start  # предварит. укажите IP вашего сервера в /opt/var/nerv/httpd.conf
    ```
