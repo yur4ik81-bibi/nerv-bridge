@@ -1,4 +1,4 @@
-name: NERV Bridge ShellCheck & Package
+name: NERV Bridge ShellCheck
 on:
   push:
     branches: [ main ]
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run ShellCheck
         run: |
-          shellcheck -s sh customize.sh service.sh www/cgi-bin/api > sc.txt 2>&1 || true
+          shellcheck -s sh android/customize.sh android/service.sh android/www/cgi-bin/api router/S99nerv router/www/cgi-bin/api > sc.txt 2>&1 || true
           if [ -s sc.txt ]; then
             {
               echo "## ShellCheck Report"

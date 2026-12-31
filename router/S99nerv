@@ -1,0 +1,85 @@
+#!/bin/sh
+ENABLED=yes
+PID_FILE="/opt/var/run/nerv.pid"
+BIND_ADDR="192.168.1.1:8765"
+WWW_DIR="/opt/var/nerv/www"
+CONF_FILE="/opt/var/nerv/httpd.conf"
+BASE_DIR="/opt/var/line"
+TOKEN_FILE="$BASE_DIR/token.txt"
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+BB=""
+for p in /opt/bin/busybox /bin/busybox /usr/bin/busybox; do
+  [ -x "$p" ] && { BB="$p"; break; }
+done
+[ -z "$BB" ] && BB="$(command -v busybox 2>/dev/null)"
+[ -z "$BB" ] && { echo "S99nerv: busybox not found"; exit 1; }
+
+ensure_token() {
+  if [ -s "$TOKEN_FILE" ]; then
+    T=$("$BB" tr -d " \r\n\t" < "$TOKEN_FILE" 2>/dev/null)
+    [ -n "$T" ] && return 0
+  fi
+
+  mkdir -p "$BASE_DIR"
+  NEW_TOKEN=$(dd if=/dev/urandom bs=128 count=1 2>/dev/null | "$BB" tr -cd 'A-Za-z0-9' 2>/dev/null | "$BB" cut -c1-32 2>/dev/null)
+
+  if [ -z "$NEW_TOKEN" ]; then
+    NEW_TOKEN=$(printf "%s%s" "$("$BB" date +%s 2>/dev/null)" "$$" | "$BB" md5sum 2>/dev/null | "$BB" cut -c1-32 2>/dev/null)
+    [ -n "$NEW_TOKEN" ] && echo "S99nerv: WARNING: /dev/urandom недоступен, использован fallback-токен"
+  fi
+
+  if [ -n "$NEW_TOKEN" ]; then
+    printf "%s\n" "$NEW_TOKEN" > "$TOKEN_FILE"
+    chmod 600 "$TOKEN_FILE" 2>/dev/null
+    echo "S99nerv: сгенерирован новый токен в $TOKEN_FILE"
+  else
+    echo "S99nerv: ERROR: не удалось сгенерировать токен; api вернёт 503" >&2
+  fi
+}
+
+start() {
+  mkdir -p "$BASE_DIR/node" "$BASE_DIR/backup" /opt/var/run
+  chmod 0755 "$WWW_DIR/cgi-bin/api" 2>/dev/null
+
+  ensure_token
+  [ -f "$BASE_DIR/upstream.conf" ] && chmod 600 "$BASE_DIR/upstream.conf" 2>/dev/null
+
+  stop
+  sleep 1
+
+  "$BB" nohup "$BB" httpd -f -p "$BIND_ADDR" -h "$WWW_DIR" -c "$CONF_FILE" >/dev/null 2>&1 &
+  PID=$!
+  sleep 1
+
+  if [ -z "$PID" ] || [ ! -d "/proc/$PID" ]; then
+    echo "S99nerv: httpd failed to start on $BIND_ADDR"
+    rm -f "$PID_FILE"
+    return 1
+  fi
+
+  echo "$PID" > "$PID_FILE"
+  echo -1000 > "/proc/$PID/oom_score_adj" 2>/dev/null
+  echo "S99nerv: started httpd pid=$PID on $BIND_ADDR"
+}
+
+stop() {
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
+    if [ -n "$OLD_PID" ] && [ -d "/proc/$OLD_PID" ]; then
+      CMDLINE=$(tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null)
+      case "$CMDLINE" in
+        *httpd*) kill "$OLD_PID" 2>/dev/null ;;
+        *)       echo "S99nerv: PID $OLD_PID is not httpd, refusing to kill" ;;
+      esac
+    fi
+    rm -f "$PID_FILE"
+  fi
+}
+
+case "$1" in
+  start)   start ;;
+  stop)    stop ;;
+  restart) stop; sleep 1; start ;;
+  *) echo "Usage: $0 {start|stop|restart}" ;;
+esac

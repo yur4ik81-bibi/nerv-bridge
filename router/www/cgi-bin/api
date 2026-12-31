@@ -1,0 +1,329 @@
+#!/bin/sh
+export PATH="/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+BB=""
+for p in /opt/bin/busybox /bin/busybox /usr/bin/busybox; do
+  [ -x "$p" ] && { BB="$p"; break; }
+done
+[ -z "$BB" ] && BB="$(command -v busybox 2>/dev/null)"
+[ -z "$BB" ] && { printf "Status: 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nbusybox not found"; exit 1; }
+
+BASE_DIR="/opt/var/line"
+BACKUP_DIR="/opt/var/line/backup"
+TOKEN_FILE="$BASE_DIR/token.txt"
+
+MAX_BODY=65536
+MAX_DECOMPRESS_BYTES=12288
+MAX_OUTPUT_BYTES=16384
+MAX_MEM_BYTES=65536
+CMD_TIMEOUT=20
+STREAM_TIMEOUT=180
+NONSTREAM_TIMEOUT=45
+
+json_escape() {
+  "$BB" tr -d '\001-\010\013-\037' | "$BB" awk '
+    BEGIN { ORS=""; first=1 }
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\t/, "\\t")
+      if (!first) printf "\\n"
+      first=0
+      printf "%s", $0
+    }'
+}
+
+send_headers() {
+  printf "Status: %s\r\n" "$1"
+  printf "Content-Type: %s\r\n" "$2"
+  if [ -n "$3" ]; then
+    printf "Content-Length: %s\r\n" "$3"
+  fi
+  printf "Cache-Control: no-cache\r\n"
+  printf "X-Content-Type-Options: nosniff\r\n"
+  printf "\r\n"
+}
+
+send_json() {
+  MSG_CAP=$(printf "%s" "$3" | "$BB" dd bs=4096 count=32 2>/dev/null)
+  ESC_MSG=$(printf "%s" "$MSG_CAP" | json_escape)
+  send_headers "$1" "application/json; charset=utf-8"
+  printf '{"ok":%s,"output":"%s"}' "$2" "$ESC_MSG"
+  exit 0
+}
+
+line_pkg_decompress() {
+  {
+    "$BB" printf '\037\213\010\000\000\000\000\000\000\377'
+    printf "%s" "$1" | "$BB" base64 -d 2>/dev/null | "$BB" tail -c +3 2>/dev/null
+    "$BB" printf '\000\000\000\000\000\000\000\000'
+  } | "$BB" gzip -dc 2>/dev/null
+}
+
+if [ "$REQUEST_METHOD" = "OPTIONS" ]; then
+  send_headers "204 No Content" "text/plain"
+  exit 0
+fi
+
+HOST="${HTTP_HOST%%:*}"
+if [ -z "$HOST" ]; then
+  send_json "400 Bad Request" "false" "Отсутствует заголовок Host"
+fi
+HOST_LOWER=$(printf "%s" "$HOST" | "$BB" tr 'A-Z' 'a-z')
+case "$HOST_LOWER" in
+  127.0.0.1|192.168.1.1|localhost) ;;
+  *) send_json "403 Forbidden" "false" "Недопустимый заголовок Host" ;;
+esac
+
+if [ ! -s "$TOKEN_FILE" ]; then
+  send_json "503 Service Unavailable" "false" "Файл token.txt отсутствует или пуст"
+fi
+EXPECTED_TOKEN=$("$BB" tr -d " \r\n\t" < "$TOKEN_FILE")
+if [ -z "$EXPECTED_TOKEN" ]; then
+  send_json "503 Service Unavailable" "false" "Токен пуст"
+fi
+
+AUTH_OK=0
+case "$HTTP_AUTHORIZATION" in
+  "Bearer $EXPECTED_TOKEN") AUTH_OK=1 ;;
+esac
+[ "$HTTP_X_NERV_TOKEN" = "$EXPECTED_TOKEN" ] && AUTH_OK=1
+if [ "$AUTH_OK" -ne 1 ]; then
+  send_json "401 Unauthorized" "false" "Ошибка авторизации: неверный или отсутствует токен"
+fi
+
+if [ "$REQUEST_METHOD" = "POST" ]; then
+  CT_LOWER=$(printf "%s" "$CONTENT_TYPE" | "$BB" tr 'A-Z' 'a-z')
+  case "$CT_LOWER" in
+    application/json*|application/*+json*) ;;
+    *) send_json "415 Unsupported Media Type" "false" "Требуется Content-Type: application/json" ;;
+  esac
+fi
+
+if [ "$REQUEST_METHOD" = "GET" ]; then
+  case "${REQUEST_URI}${PATH_INFO}" in
+    */v1/models*)
+      NOW=$("$BB" date +%s)
+      send_headers "200 OK" "application/json; charset=utf-8"
+      printf '{"object":"list","data":[{"id":"nerv-router","object":"model","created":%s,"owned_by":"nerv"}]}' "$NOW"
+      exit 0
+      ;;
+    *)
+      send_json "200 OK" "true" "NERV_ROUTER_READY"
+      ;;
+  esac
+fi
+
+if [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt "$MAX_BODY" ] 2>/dev/null; then
+  send_json "413 Payload Too Large" "false" "Запрос превышает лимит 64 КБ"
+fi
+
+BODY=""
+if [ -n "$CONTENT_LENGTH" ] && [ "$CONTENT_LENGTH" -gt 0 ] 2>/dev/null; then
+  BODY=$("$BB" dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
+fi
+
+if [ -z "$BODY" ]; then
+  send_json "400 Bad Request" "false" "Пустое тело запроса"
+fi
+
+extract_json_str() {
+  KEY="$1"
+  printf "%s" "$BODY" | "$BB" awk -v k="$KEY" '
+  BEGIN { RS=""; pat="\"" k "\"" }
+  {
+    p = index($0, pat)
+    if (p == 0) exit
+    rest = substr($0, p + length(pat))
+    sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+    out = ""
+    while (length(rest) > 0) {
+      q = index(rest, "\"")
+      if (q == 0) { out = out rest; break }
+      if (q > 1 && substr(rest, q - 1, 1) == "\\") {
+        out = out substr(rest, 1, q)
+        rest = substr(rest, q + 1)
+      } else {
+        out = out substr(rest, 1, q - 1)
+        break
+      }
+    }
+    gsub(/\\n/, "\n", out)
+    gsub(/\\r/, "\r", out)
+    gsub(/\\t/, "\t", out)
+    gsub(/\\"/, "\"", out)
+    gsub(/\\\\/, "\\", out)
+    printf "%s", out
+  }'
+}
+
+IS_STREAM=0
+printf "%s" "$BODY" | "$BB" grep -Eq '"stream"[[:space:]]*:[[:space:]]*true' && IS_STREAM=1
+
+case "${REQUEST_URI}${PATH_INFO}" in
+  */v1/chat/completions*)
+    UPSTREAM_URL=""
+    UPSTREAM_KEY=""
+    if [ -f "$BASE_DIR/upstream.conf" ]; then
+      UPSTREAM_URL=$("$BB" awk -F= '/^UPSTREAM_URL=/{sub(/^[^=]*=/,""); gsub(/^["\047]|["\047]$/,""); print; exit}' "$BASE_DIR/upstream.conf")
+      UPSTREAM_KEY=$("$BB" awk -F= '/^UPSTREAM_KEY=/{sub(/^[^=]*=/,""); gsub(/^["\047]|["\047]$/,""); print; exit}' "$BASE_DIR/upstream.conf")
+    fi
+
+    case "$UPSTREAM_URL" in
+      http://*|https://*) ;;
+      *) UPSTREAM_URL="" ;;
+    esac
+    UPSTREAM_KEY=$(printf "%s" "$UPSTREAM_KEY" | "$BB" tr -d '\r\n')
+    case "$UPSTREAM_URL" in
+      *[![:graph:]]*) UPSTREAM_URL="" ;;
+    esac
+
+    if [ -n "$UPSTREAM_URL" ] && [ -n "$UPSTREAM_KEY" ]; then
+      if [ "$IS_STREAM" -eq 1 ]; then
+        send_headers "200 OK" "text/event-stream; charset=utf-8"
+        if command -v curl >/dev/null 2>&1; then
+          curl -sSN --max-time "$STREAM_TIMEOUT" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $UPSTREAM_KEY" \
+            -d "$BODY" "$UPSTREAM_URL" 2>/dev/null
+        else
+          "$BB" timeout "$STREAM_TIMEOUT" "$BB" wget -q -O - \
+            --header="Content-Type: application/json" \
+            --header="Authorization: Bearer $UPSTREAM_KEY" \
+            --post-data="$BODY" "$UPSTREAM_URL" 2>/dev/null
+        fi
+        exit 0
+      else
+        TMP_UP="/tmp/.nerv_up.$$"
+        if command -v curl >/dev/null 2>&1; then
+          curl -sS --max-time "$NONSTREAM_TIMEOUT" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $UPSTREAM_KEY" \
+            -d "$BODY" "$UPSTREAM_URL" > "$TMP_UP" 2>/dev/null
+          UP_RC=$?
+        else
+          "$BB" timeout "$NONSTREAM_TIMEOUT" "$BB" wget -q -O "$TMP_UP" \
+            --header="Content-Type: application/json" \
+            --header="Authorization: Bearer $UPSTREAM_KEY" \
+            --post-data="$BODY" "$UPSTREAM_URL" 2>/dev/null
+          UP_RC=$?
+        fi
+        if [ "$UP_RC" -eq 0 ] && [ -s "$TMP_UP" ]; then
+          UP_SIZE=$(wc -c < "$TMP_UP" 2>/dev/null | "$BB" tr -d ' \t\n')
+          send_headers "200 OK" "application/json; charset=utf-8" "$UP_SIZE"
+          cat "$TMP_UP"
+          rm -f "$TMP_UP"
+          exit 0
+        fi
+        rm -f "$TMP_UP"
+      fi
+    fi
+
+    USER_MSG=$(extract_json_str "content")
+    REPLY="Роутерный узел Н.Е.Р.В. активен. Апстрим не задан или недоступен ($BASE_DIR/upstream.conf). Получено символов: ${#USER_MSG}."
+    ESC_REPLY=$(printf "%s" "$REPLY" | json_escape)
+    NOW=$("$BB" date +%s)
+
+    if [ "$IS_STREAM" -eq 1 ]; then
+      send_headers "200 OK" "text/event-stream; charset=utf-8"
+      printf 'data: {"id":"chatcmpl-nerv","object":"chat.completion.chunk","created":%s,"model":"nerv-router","choices":[{"index":0,"delta":{"role":"assistant","content":"%s"},"finish_reason":null}]}\n\n' "$NOW" "$ESC_REPLY"
+      printf 'data: {"id":"chatcmpl-nerv","object":"chat.completion.chunk","created":%s,"model":"nerv-router","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' "$NOW"
+      printf 'data: [DONE]\n\n'
+    else
+      send_headers "200 OK" "application/json; charset=utf-8"
+      printf '{"id":"chatcmpl-nerv","object":"chat.completion","created":%s,"model":"nerv-router","choices":[{"index":0,"message":{"role":"assistant","content":"%s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}' "$NOW" "$ESC_REPLY"
+    fi
+    exit 0
+    ;;
+esac
+
+ACTION=$(extract_json_str "action")
+[ -z "$ACTION" ] && ACTION="exec"
+
+if [ "$ACTION" = "memory" ]; then
+  OUT=""
+  if [ -f "$BASE_DIR/core_mini.md" ]; then
+    OUT=$(cat "$BASE_DIR/core_mini.md")
+  else
+    OUT="# Мини-ядро не найдено на роутере"
+  fi
+  OUT="$OUT
+
+---
+## ОТКРЫТАЯ ПАПКА УЗЛА ($BASE_DIR/node | Ядро: Роутер)"
+  for fn in device.txt network.txt settings.txt; do
+    if [ -f "$BASE_DIR/node/$fn" ]; then
+      OUT="$OUT
+
+### [$fn]
+$(cat "$BASE_DIR/node/$fn")"
+    fi
+  done
+
+  OUT_BYTES=$(printf "%s" "$OUT" | wc -c 2>/dev/null | "$BB" tr -d ' \t\n')
+  OUT_BYTES=${OUT_BYTES:-0}
+  if [ "$OUT_BYTES" -gt "$MAX_MEM_BYTES" ]; then
+    OUT=$(printf "%s" "$OUT" | "$BB" dd bs=4096 count=16 2>/dev/null)
+    OUT="$OUT
+...(memory обрезан: ${OUT_BYTES} байт > ${MAX_MEM_BYTES} байт)"
+  fi
+
+  send_json "200 OK" "true" "$OUT"
+fi
+
+if [ "$ACTION" = "backup" ]; then
+  TSD=$("$BB" date +"%Y%m%d%H%M%S")
+  ARC="$BACKUP_DIR/line_backup_router_${TSD}.tar.gz"
+  mkdir -p "$BACKUP_DIR"
+  ITEMS=""
+  [ -f "$BASE_DIR/core_mini.md" ] && ITEMS="$ITEMS core_mini.md"
+  [ -d "$BASE_DIR/node" ] && ITEMS="$ITEMS node"
+  if [ -n "$ITEMS" ]; then
+    "$BB" tar -czf "$ARC" -C "$BASE_DIR" $ITEMS 2>/dev/null
+    chmod 600 "$ARC" 2>/dev/null
+    send_json "200 OK" "true" "Роутер OK: бэкап сохранён в $ARC"
+  else
+    send_json "200 OK" "false" "Файлы ядра в $BASE_DIR не найдены"
+  fi
+fi
+
+RAW_CMD=$(extract_json_str "cmd")
+
+case "$RAW_CMD" in
+  LINE_PKG:*)
+    B64_DATA=$(printf "%s" "${RAW_CMD#LINE_PKG:}" | "$BB" tr -d " \r\n\t")
+
+    CMD_SIZE=$(line_pkg_decompress "$B64_DATA" | wc -c 2>/dev/null | "$BB" tr -d ' \t\n')
+    CMD_SIZE=${CMD_SIZE:-0}
+    if [ "$CMD_SIZE" -gt "$MAX_DECOMPRESS_BYTES" ]; then
+      send_json "413 Payload Too Large" "false" "LINE_PKG: распакованная команда > ${MAX_DECOMPRESS_BYTES} байт (${CMD_SIZE})"
+    fi
+
+    CMD=$(line_pkg_decompress "$B64_DATA" | "$BB" dd bs=4096 count=3 2>/dev/null)
+    if [ -z "$CMD" ]; then
+      send_json "200 OK" "false" "Ошибка распаковки LINE_PKG (zlib/base64)"
+    fi
+    ;;
+  *)
+    CMD="$RAW_CMD"
+    ;;
+esac
+
+[ -z "$CMD" ] && send_json "200 OK" "true" "(пустая команда)"
+
+TMP_OUT="/tmp/.nerv_out.$$"
+printf "%s\n" "$CMD" | "$BB" timeout "$CMD_TIMEOUT" /bin/sh > "$TMP_OUT" 2>&1
+RC=$?
+
+OUT_SIZE=$(wc -c < "$TMP_OUT" 2>/dev/null | "$BB" tr -d ' \t\n')
+OUT_SIZE=${OUT_SIZE:-0}
+RES=$("$BB" dd if="$TMP_OUT" bs=4096 count=4 2>/dev/null)
+rm -f "$TMP_OUT"
+
+if [ "$OUT_SIZE" -gt "$MAX_OUTPUT_BYTES" ]; then
+  RES="$RES
+...(вывод обрезан на ${MAX_OUTPUT_BYTES} байт, всего: ${OUT_SIZE} байт)"
+fi
+[ -z "$RES" ] && RES="(выполнено, код: $RC)"
+
+send_json "200 OK" "true" "$RES"

@@ -1,16 +1,28 @@
-# nerv-bridge
+# Н.Е.Р.В. (NERV Bridge)
 
-Автономный root-модуль для Android (Magisk / KernelSU / APatch), разворачивающий локальный HTTP/CGI-мост и OpenAI-совместимый API-шлюз на `127.0.0.1:8765` без внешних зависимостей (исключительно на встроенном `busybox` и `/system/bin/sh`).
+Сверхлёгкий системный CGI-шлюз на чистом `POSIX sh` + `busybox httpd` (без Python, Node.js и тяжёлых библиотек) для локальной оркестрации узлов домашней инфраструктуры.
 
-## Основные возможности
-1. **Локальный RPC-интерфейс (`POST /cgi-bin/api`):**
-   - `action: "exec"` — выполнение команд в `/system/bin/sh` с таймаутом 20 секунд; поддержка сжатых пакетов `LINE_PKG:<base64(zlib)>`.
-   - `action: "memory"` — сборка состояния локального узла (`core_mini.md`, `device.txt`, `network.txt`, `settings.txt`).
-   - `action: "backup"` — создание архива `.tar.gz` рабочего каталога в резервную папку.
-2. **OpenAI-совместимый API (`/v1/models`, `/v1/chat/completions`):**
-   - Поддержка обычных JSON-ответов и потоковой передачи SSE (`"stream": true`).
-   - Проксирование запросов во внешний LLM-апстрим при наличии `/data/media/0/line/upstream.conf` (`UPSTREAM_URL` и `UPSTREAM_KEY`) или автономный локальный ответ `nerv-local`.
-3. **Защита и живучесть:**
-   - Привязка строго к локальному интерфейсу `127.0.0.1:8765`.
-   - Защита процесса `busybox httpd` от выгрузки ядром (`oom_score_adj = -1000`).
-   - Опциональная авторизация по токену из `/data/media/0/line/token.txt` (`Authorization: Bearer` / `X-Nerv-Token`).
+## Структура репозитория
+
+* **`android/`** — модуль для Android (`Magisk` / `KernelSU` / `APatch`), готовый пакет: `android/nerv_bridge.zip`.
+* **`router/`** — сборка для маршрутизаторов (`Keenetic` / `OpenWrt` / `Padavan` с установленным `Entware`), готовый пакет: `router/n.e.r.v.tar.gz` (~4,8 КБ).
+
+## Установка на роутер (Entware / BusyBox)
+
+1. Скопировать и распаковать `router/n.e.r.v.tar.gz` в каталог `/opt/var/nerv` и перенести инит-скрипт:
+   ```sh
+   mkdir -p /opt/var/nerv /opt/var/line
+   tar -xzf n.e.r.v.tar.gz -C /opt/var/nerv
+   mv /opt/var/nerv/S99nerv /opt/etc/init.d/S99nerv
+   chmod 0755 /opt/etc/init.d/S99nerv /opt/var/nerv/www/cgi-bin/api
+   ```
+2. Запустить службу (при первом старте автоматически создастся 32-символьный ключ в `/opt/var/line/token.txt` с правами `600`):
+   ```sh
+   /opt/etc/init.d/S99nerv start
+   ```
+
+## Безопасность и возможности
+
+* **Сетевой контур:** доступ разрешён только локальному узлу (`127.0.0.1`) и доверенному серверу (`192.168.1.68`) в `httpd.conf`.
+* **Защита от CSRF и подделки:** строгая проверка заголовка `Host`, обязательный `Content-Type: application/json` для `POST`-запросов и авторизация по токену (`Bearer` или `X-Nerv-Token`).
+* **Контроль ресурсов:** ограничение входящего запроса (64 КБ) и вывода команд (16 КБ), поддержка сжатых пакетов `LINE_PKG` (`zlib + Base64`), совместимость с OpenAI API (`/v1/chat/completions` со стримингом и `/v1/models`).
