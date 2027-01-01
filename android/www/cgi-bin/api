@@ -15,9 +15,9 @@ if [ -z "$BB" ]; then
 fi
 
 BASE_DIR="/data/media/0/line"
-BACKUP_DIR="/data/media/0/nerv_backup"
+BACKUP_DIR="/data/adb/nerv_backup"
 NODE_DIR="$BASE_DIR/node"
-TOKEN_FILE="$BASE_DIR/token.txt"
+TOKEN_FILE="/data/adb/nerv_token"
 UPSTREAM_FILE="/data/adb/nerv_upstream.conf"
 
 MAX_BODY=1048576
@@ -28,7 +28,10 @@ MAX_CMD_LEN=32768
 TMPDIR=/data/adb/nerv_tmp
 mkdir -p "$TMPDIR" 2>/dev/null || TMPDIR=/data/local/tmp
 chmod 700 "$TMPDIR" 2>/dev/null
-mktmp() { "$BB" mktemp "$TMPDIR/nerv.XXXXXX" 2>/dev/null || echo "$TMPDIR/nerv.$$"; }
+BODY_FILE=""; RESP_FILE=""; TMP_OUT=""; TMP_DEC=""
+cleanup() { rm -f "$BODY_FILE" "$RESP_FILE" "$TMP_OUT" "$TMP_DEC" 2>/dev/null; }
+trap cleanup 0 1 2 15
+mktmp() { f=$("$BB" mktemp "$TMPDIR/nerv.XXXXXX" 2>/dev/null) || return 1; [ -n "$f" ] || return 1; printf "%s" "$f"; }
 
 read_capped() {
   file="$1"; max="$2"
@@ -75,6 +78,10 @@ send_json() {
   exit 0
 }
 
+case "${HTTP_HOST:-}" in
+  127.0.0.1:8765|localhost:8765|127.0.0.1|localhost|"") : ;;
+  *) send_json "403 Forbidden" "false" "Invalid Host header" ;;
+esac
 if [ -n "$HTTP_ORIGIN" ]; then
   send_json "403 Forbidden" "false" "Cross-origin requests are not allowed"
 fi
@@ -125,7 +132,8 @@ if [ "$REQUEST_METHOD" != "POST" ]; then
   send_json "405 Method Not Allowed" "false" "Only GET and POST allowed"
 fi
 
-case "$CONTENT_TYPE" in
+CTYPE=$(printf "%s" "${CONTENT_TYPE:-}" | "$BB" tr "A-Z" "a-z")
+case "$CTYPE" in
   application/json*|application/*+json*) : ;;
   *) send_json "415 Unsupported Media Type" "false" "Content-Type must be application/json" ;;
 esac
@@ -194,7 +202,9 @@ load_upstream() {
   UPSTREAM_URL=""; UPSTREAM_KEY=""
   [ -f "$UPSTREAM_FILE" ] || return 1
   perm=$("$BB" stat -c %a "$UPSTREAM_FILE" 2>/dev/null)
-  case "${perm#??}" in *[2367]) return 1 ;; esac
+  owner=$("$BB" stat -c %u "$UPSTREAM_FILE" 2>/dev/null)
+  [ "$owner" = "0" ] || return 1
+  case "$perm" in 600|400) : ;; *) return 1 ;; esac
   while IFS='=' read -r k v; do
     case "$k" in
       UPSTREAM_URL) UPSTREAM_URL="$v" ;;
@@ -314,7 +324,7 @@ if [ "$ACTION" = "backup" ]; then
   )
 
   if [ -s "$ARC" ]; then
-    chown media_rw:media_rw "$ARC" 2>/dev/null
+    chown 0:0 "$ARC" 2>/dev/null
     chmod 600 "$ARC" 2>/dev/null
     rm -f "$BODY_FILE"
     send_json "200 OK" "true" "Бэкап: $ARC"
