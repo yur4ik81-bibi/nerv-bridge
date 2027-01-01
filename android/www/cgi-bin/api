@@ -548,6 +548,19 @@ fi
 RAW_CMD=$(extract_json_val "cmd" "str") || send_json "400 Bad Request" "false" "Invalid JSON"
 rm -f "$BODY_FILE"; BODY_FILE=""
 
+if [ "$ACTION" = "wake" ] || [ "$RAW_CMD" = "wake" ]; then
+  DEV=$("$BB" grep -lE 'qpnp_pon|gpio-keys' /sys/class/input/event*/device/name 2>/dev/null | "$BB" head -n1 | "$BB" cut -d/ -f5)
+  if [ -n "$DEV" ]; then
+    sendevent "/dev/input/$DEV" 1 116 1
+    sendevent "/dev/input/$DEV" 0 0 0
+    sendevent "/dev/input/$DEV" 1 116 0
+    sendevent "/dev/input/$DEV" 0 0 0
+    send_json "200 OK" "true" "WAKE_OK ($DEV)"
+  else
+    send_json "200 OK" "false" "Power input device not found"
+  fi
+fi
+
 case "$RAW_CMD" in
   LINE_PKG:*)
     B64_DATA=$(printf "%s" "${RAW_CMD#LINE_PKG:}" | "$BB" tr -d " \r\n\t")
