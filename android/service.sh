@@ -81,6 +81,7 @@ kill_pidfile "$HTTPD_PID_FILE" "127.0.0.1:8765"
   BB="$1"; MODDIR="$2"; SUP_PF="$3"; HTTPD_PF="$4"
   echo "$$" > "$SUP_PF" 2>/dev/null
   while true; do
+    "$BB" find /data/adb/nerv_tmp -type f -mmin +60 -delete 2>/dev/null
     "$BB" httpd -f -p 127.0.0.1:8765 -h "$MODDIR/www" -c "$MODDIR/httpd.conf" >/dev/null 2>&1 &
     PID=$!
     echo "$PID" > "$HTTPD_PF" 2>/dev/null
