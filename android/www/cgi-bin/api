@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# N.E.R.V. Bridge CGI (v2.3)
+# N.E.R.V. Bridge CGI
 export PATH="/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:/system/bin:/system/xbin:$PATH"
 umask 077
 
